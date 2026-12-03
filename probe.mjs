@@ -1,0 +1,497 @@
+#!/usr/bin/env node
+/**
+ * wa-blast-probe — probe Baileys mandiri untuk masalah pengiriman WA Blast.
+ *
+ * Yang dilakukan (sesuai permintaan Wisanggeni: sesi + sendMessage):
+ *   1. Membuat sesi WhatsApp melalui kode pairing (nomor baru).
+ *   2. Untuk SATU nomor tujuan, memeriksa dan mencatat:
+ *      - onWhatsApp: apakah nomor terdaftar di WhatsApp?
+ *      - Pemetaan LID: apakah PN dapat dipetakan ke LID? (getLIDForPN)
+ *      - tc-token: apakah token privasi untuk penerima ini sudah tersimpan?
+ *   3. Mengirim SATU pesan tes dan mencatat hasilnya:
+ *      - hasil sendMessage (ID pesan atau error) beserta receipt yang diterima; atau
+ *      - error persisnya (479 smax-invalid / 403 / 503 / lainnya) beserta detail.
+ *
+ * Mode:
+ *   --mode baseline : perilaku standar Baileys 7.x.
+ *                     CATATAN: Baileys standar baru menerbitkan tc-token SETELAH
+ *                     pengiriman pertama. Jadi, pesan pertama ke non-kontak dikirim
+ *                     TANPA tc-token — inilah dugaan penyebab utamanya.
+ *   --mode patched  : menerbitkan token privasi untuk penerima SEBELUM pengiriman
+ *                     (sock.issuePrivacyTokens), lalu menyimpannya agar pesan pertama
+ *                     sudah membawa tc-token yang valid.
+ *                     Ini menguji gagasan patch core-lib TANPA melakukan fork Baileys.
+ *
+ * Jalankan sekali untuk setiap target (kontak vs non-kontak), misalnya:
+ *   node probe.mjs --sender 62812xxxx --target 62819xxxx --mode baseline
+ *   node probe.mjs --sender 62812xxxx --target 62819xxxx --mode patched
+ *
+ * Nilai cadangan dari env: SENDER_NUMBER, TARGET_NUMBER, PROBE_MODE, PROBE_MESSAGE.
+ * Sesi autentikasi tersimpan dalam ./auth_info (beberapa file). Hapus folder itu
+ * untuk melakukan pairing ulang.
+ * Laporan JSON ditulis ke ./probe-report-<mode>-<target>-<timestamp>.json.
+ * Kirim file laporan itu (log) ke klien sebagai bukti. JANGAN kirim kode sumber ini
+ * kepada klien sebelum syarat pembayaran dan pembayaran pertama disepakati.
+ */
+
+import makeWASocket, {
+	DisconnectReason,
+	fetchLatestBaileysVersion,
+	getBinaryNodeChild,
+	getBinaryNodeChildren,
+	jidNormalizedUser,
+	useMultiFileAuthState,
+} from '@whiskeysockets/baileys'
+import pino from 'pino'
+import fs from 'node:fs'
+import path from 'node:path'
+
+// ---------------------------------------------------------------- argumen
+function parseArgs() {
+	// Baca argumen berformat --nama nilai; --help menjadi penanda tanpa nilai.
+	const args = process.argv.slice(2)
+	const out = {}
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i]
+		if (a === '--help' || a === '-h') out.help = true
+		else if (a.startsWith('--')) out[a.slice(2)] = args[i + 1] ?? true
+	}
+	return out
+}
+
+function normPhone(raw, label) {
+	if (!raw) throw new Error(`nomor ${label} wajib diisi (--${label} atau env)`)
+	let d = String(raw).replace(/[^0-9]/g, '')
+	// Ubah awalan lokal 0 menjadi kode negara Indonesia.
+	if (d.startsWith('0')) d = '62' + d.slice(1)
+	if (d.length < 10 || d.length > 15) throw new Error(`nomor ${label} tidak valid: ${raw}`)
+	return d
+}
+
+function usage() {
+	console.log(`
+wa-blast-probe — probe kirim pesan Baileys (issue 479 + tc-token)
+
+  node probe.mjs --sender 62812xxxx --target 62819xxxx --mode baseline
+  node probe.mjs --sender 62812xxxx --target 62819xxxx --mode patched [--message "teks"]
+
+  --sender   nomor pengirim (fresh, dari virtusimotp) — format internasional, mis. 6281234567890
+  --target   nomor tujuan (satu per jalan; ulangi untuk kontak vs non-kontak)
+  --mode     baseline | patched   (default: baseline)
+  --message  teks pesan tes (default: "Probe DayDev ...")
+  --auth     folder sesi (default: ./auth_info)
+
+  Env: SENDER_NUMBER, TARGET_NUMBER, PROBE_MODE, PROBE_MESSAGE
+`)
+}
+
+const args = parseArgs()
+if (args.help) {
+	usage()
+	process.exit(0)
+}
+
+const sender = normPhone(args.sender || process.env.SENDER_NUMBER, 'sender')
+const target = normPhone(args.target || process.env.TARGET_NUMBER, 'target')
+const mode = (args.mode || process.env.PROBE_MODE || 'baseline').toLowerCase()
+if (!['baseline', 'patched'].includes(mode)) throw new Error(`mode harus baseline atau patched, bukan: ${mode}`)
+const messageText =
+	args.message || process.env.PROBE_MESSAGE || `Probe DayDev — tes kirim [${mode}] ${new Date().toISOString()}`
+const authFolder = args.auth || './auth_info'
+const startedAt = new Date().toISOString()
+
+const targetPnJid = jidNormalizedUser(`${target}@s.whatsapp.net`)
+const report = {
+	startedAt,
+	mode,
+	sender,
+	target,
+	targetPnJid,
+	baileys: '7.0.1',
+	steps: {},
+	send: {},
+	connectionCloses: [],
+}
+let activeSocket
+
+// ---------------------------------------------------------------- fungsi bantu
+const log = (tag, obj) => console.log(`[${tag}]`, typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2))
+const nowSec = () => Math.floor(Date.now() / 1000)
+
+// Hitung umur token; masa berlaku mengikuti aturan bucket 7 hari Baileys (~28 hari).
+function tokenAgeDays(timestamp) {
+	if (!timestamp) return null
+	return Math.round((Date.now() / 1000 - Number(timestamp)) / 86400)
+}
+
+async function readToken(keys, jid) {
+	try {
+		const data = await keys.get('tctoken', [jid])
+		const entry = data?.[jid]
+		if (!entry?.token?.length) return { jid, present: false }
+		// Jangan catat nilai token mentah; laporan hanya memuat panjang dan metadata.
+		return {
+			jid,
+			present: true,
+			tokenBytes: entry.token.length,
+			timestamp: entry.timestamp,
+			ageDays: tokenAgeDays(entry.timestamp),
+			senderTimestamp: entry.senderTimestamp,
+		}
+	} catch (e) {
+		return { jid, present: false, readError: e.message }
+	}
+}
+
+// Simpan token penerima dari hasil IQ issuePrivacyTokens. Baileys menyimpan token
+// dengan JID hasil pemetaan LID jika pemetaan tersebut tersedia.
+async function storeIssuedToken(keys, result, fallbackJid, getLIDForPN) {
+	const tokensNode = getBinaryNodeChild(result, 'tokens')
+	if (!tokensNode) return { stored: false, reason: 'no <tokens> node in IQ result' }
+	const stored = []
+	for (const node of getBinaryNodeChildren(tokensNode, 'token')) {
+		if (node.attrs?.type !== 'trusted_contact' || !(node.content instanceof Uint8Array)) continue
+		const ts = Number(node.attrs?.t || 0)
+		if (!ts) continue
+		let storageJid = jidNormalizedUser(fallbackJid)
+		let mappingError
+		try {
+			// Gunakan LID sebagai kunci penyimpanan jika PN berhasil dipetakan.
+			const lid = await getLIDForPN(storageJid)
+			if (lid) storageJid = jidNormalizedUser(lid)
+		} catch (e) {
+			mappingError = e.message
+		}
+		const existing = await keys.get('tctoken', [storageJid])
+		const existingTs = Number(existing?.[storageJid]?.timestamp || 0)
+		if (existingTs > ts) continue
+		await keys.set({
+			tctoken: {
+				[storageJid]: {
+					...existing?.[storageJid],
+					token: node.content,
+					timestamp: node.attrs.t,
+				},
+			},
+		})
+		stored.push({ storageJid, timestamp: node.attrs.t, tokenBytes: node.content.length, mappingError })
+	}
+	return { stored: stored.length > 0, entries: stored }
+}
+
+function waitForPairingReady(sock, timeoutMs = 60_000) {
+	return new Promise((resolve, reject) => {
+		const cleanup = () => {
+			clearTimeout(timer)
+			sock.ev.off('connection.update', onUpdate)
+		}
+		const timer = setTimeout(() => {
+			cleanup()
+			reject(new Error('timeout menunggu server siap untuk pairing (60 dtk)'))
+		}, timeoutMs)
+		const onUpdate = ({ qr, connection, lastDisconnect }) => {
+			// Event QR menandakan handshake awal selesai dan server siap untuk pairing.
+			if (qr) {
+				cleanup()
+				resolve()
+			} else if (connection === 'close') {
+				const code = lastDisconnect?.error?.output?.statusCode
+				const reason = DisconnectReason[code] || lastDisconnect?.error?.message || 'unknown'
+				cleanup()
+				reject(new Error(`koneksi ditutup sebelum pairing siap: ${code || 'unknown'} (${reason})`))
+			}
+		}
+		sock.ev.on('connection.update', onUpdate)
+	})
+}
+
+function createProbeSocket(version, state, saveCreds) {
+	// Socket baru memakai kredensial yang sama, termasuk setelah restartRequired.
+	const sock = makeWASocket({
+		version,
+		auth: state,
+		logger: pino({ level: 'error' }),
+		printQRInTerminal: false,
+		syncFullHistory: false,
+		markOnlineOnConnect: false,
+	})
+	sock.ev.on('creds.update', saveCreds)
+	activeSocket = sock
+	return sock
+}
+
+function waitForConnection(sock, report, timeoutMs = 180_000) {
+	return new Promise((resolve, reject) => {
+		let opened = false
+		const cleanup = () => {
+			clearTimeout(timer)
+			sock.ev.off('connection.update', onUpdate)
+		}
+		const timer = setTimeout(() => {
+			cleanup()
+			reject(new Error('timeout menunggu koneksi open (180 dtk)'))
+		}, timeoutMs)
+		const onUpdate = ({ connection, lastDisconnect }) => {
+			if (connection === 'open') {
+				if (!opened) {
+					opened = true
+					clearTimeout(timer)
+					resolve('open')
+				}
+				return
+			}
+			if (connection !== 'close') return
+
+			// Catat penutupan untuk laporan; 515 diperlakukan sebagai permintaan restart.
+			const code = lastDisconnect?.error?.output?.statusCode
+			const reason = DisconnectReason[code] || lastDisconnect?.error?.message || 'unknown'
+			report.connectionCloses.push({ at: new Date().toISOString(), code, reason })
+			log('CONNECTION-CLOSE', { code, reason })
+			cleanup()
+			// Tutup setelah open bukan hasil koneksi awal; hanya restart sebelum open yang dapat dicoba ulang.
+			if (opened) return
+			if (code === DisconnectReason.restartRequired) {
+				resolve('restartRequired')
+			} else if ([401, 403].includes(code)) {
+				reject(new Error(`koneksi ditutup server: ${code} (${reason}) — kemungkinan sesi ditolak`))
+			} else {
+				reject(new Error(`koneksi ditutup sebelum open: ${code || 'unknown'} (${reason})`))
+			}
+		}
+		sock.ev.on('connection.update', onUpdate)
+	})
+}
+
+// ---------------------------------------------------------------- alur utama
+async function main() {
+	console.log(`\n== wa-blast-probe | mode=${mode} | sender=${sender} | target=${target} ==\n`)
+
+	const { state, saveCreds } = await useMultiFileAuthState(authFolder)
+	const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }))
+	report.baileysVersion = version
+	let sock = createProbeSocket(version, state, saveCreds)
+	let connectionPromise = waitForConnection(sock, report)
+
+	// Alur kode pairing untuk nomor yang belum terdaftar.
+	if (!state.creds.registered) {
+		log('PAIRING', `nomor ${sender} belum terdaftar — meminta pairing code...`)
+		report.steps.pairingReadinessWaitStarted = true
+		report.steps.webSocketOpenForPairing = false
+		report.steps.serverPairingReady = false
+		const pairingReady = waitForPairingReady(sock)
+		// WebSocket terbuka saja belum cukup; tunggu juga sinyal kesiapan dari server.
+		await Promise.all([sock.waitForSocketOpen(), pairingReady])
+		report.steps.webSocketOpenForPairing = true
+		report.steps.serverPairingReady = true
+		report.steps.pairingCodeRequested = true
+		const code = await sock.requestPairingCode(sender)
+		console.log(`\n  >>> PAIRING CODE: ${code}  (masukkan di WhatsApp > Perangkat Tertaut > Tautkan dengan nomor telepon)\n`)
+		report.steps.pairingCodeIssued = true
+	}
+
+	let connectionState = await connectionPromise
+	let restartRequiredReconnects = 0
+	while (connectionState === 'restartRequired') {
+		if (!state.creds.registered) {
+			throw new Error('server meminta restart, tetapi kredensial sesi belum tercatat sebagai terdaftar')
+		}
+		if (restartRequiredReconnects >= 1) {
+			throw new Error('koneksi meminta restart lebih dari sekali; hentikan probe dan periksa sesi')
+		}
+		restartRequiredReconnects += 1
+		report.steps.restartRequiredReconnects = restartRequiredReconnects
+		// Setelah pairing sukses, Baileys meminta socket baru menggunakan kredensial terbaru.
+		await saveCreds()
+		sock = createProbeSocket(version, state, saveCreds)
+		connectionPromise = waitForConnection(sock, report)
+		connectionState = await connectionPromise
+	}
+
+	log('CONNECTED', `sesi terbuka sebagai ${sock.user?.id || sender}`)
+	const connectedJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : null
+	report.steps.connectedAs = connectedJid || sock.user?.id || null
+	// Cegah probe mengirim dari sesi yang berbeda dengan nomor yang diminta.
+	if (!connectedJid || !connectedJid.endsWith('@s.whatsapp.net') || connectedJid.split('@')[0] !== sender) {
+		throw new Error(
+			`identitas sesi tidak cocok atau tidak dapat diverifikasi (diminta ${sender}, sesi ${sock.user?.id || 'tidak diketahui'})`,
+		)
+	}
+
+	// --- langkah 1: pastikan nomor tujuan terdaftar di WhatsApp ------------
+	let onWhatsAppError
+	const wa = await sock.onWhatsApp(target).catch((e) => {
+		onWhatsAppError = e
+		return null
+	})
+	const targetExists = wa?.[0]?.exists === true
+	report.steps.onWhatsApp = {
+		jid: wa?.[0]?.jid,
+		exists: targetExists,
+		...(onWhatsAppError ? { error: onWhatsAppError.message } : {}),
+	}
+	log('ONWHATSAPP', report.steps.onWhatsApp)
+	// Jangan mengirim jika pemeriksaan tujuan gagal atau akun tidak ditemukan.
+	if (onWhatsAppError) throw new Error(`gagal memverifikasi nomor tujuan: ${onWhatsAppError.message}`)
+	if (!targetExists) throw new Error('nomor tujuan tidak terverifikasi sebagai akun WhatsApp; pesan tidak dikirim')
+
+	// --- langkah 2: cari pemetaan LID untuk nomor tujuan ------------------
+	const getLIDForPN = sock.signalRepository.lidMapping.getLIDForPN.bind(sock.signalRepository.lidMapping)
+	let lid = null
+	let lidLookupError
+	try {
+		lid = await getLIDForPN(targetPnJid)
+	} catch (e) {
+		lidLookupError = e
+	}
+	report.steps.lid = {
+		pn: targetPnJid,
+		lid: lid || null,
+		resolved: !!lid,
+		...(lidLookupError ? { error: lidLookupError.message } : {}),
+	}
+	log('LID', report.steps.lid)
+
+	// --- langkah 3: periksa tc-token yang sudah tersimpan untuk penerima ---
+	const tcJid = lid ? jidNormalizedUser(lid) : targetPnJid
+	report.steps.tcTokenBefore = await readToken(sock.authState.keys, tcJid)
+	if (tcJid !== targetPnJid) {
+		report.steps.tcTokenBeforePn = await readToken(sock.authState.keys, targetPnJid)
+	}
+	log('TCTOKEN-BEFORE', report.steps.tcTokenBefore)
+	// Mode patched hanya valid bila token awal belum ada dan dapat diperiksa.
+	if (mode === 'patched' && report.steps.tcTokenBefore.readError) {
+		throw new Error(
+			`mode patched dibatalkan: gagal membaca tc-token sebelum pengujian: ${report.steps.tcTokenBefore.readError}`,
+		)
+	}
+	if (mode === 'patched' && report.steps.tcTokenBefore.present) {
+		throw new Error(
+			'mode patched dibatalkan: tc-token sudah ada sebelum pengujian; gunakan sesi auth terisolasi yang belum memiliki token',
+		)
+	}
+
+	// --- langkah 4 (hanya mode patched): terbitkan token sebelum mengirim --
+	if (mode === 'patched') {
+		const issueToLid = sock.serverProps?.lidTrustedTokenIssueToLid === true
+		const issueJid = issueToLid && lid ? jidNormalizedUser(lid) : targetPnJid
+		const ts = nowSec()
+		log('ISSUE-TOKEN', `menerbitkan tc-token dulu ke ${issueJid} (issueToLid=${issueToLid})...`)
+		try {
+			const result = await sock.issuePrivacyTokens([issueJid], ts)
+			report.steps.tokenIssuance = { issueJid, timestamp: ts, resultTag: result?.tag }
+			const stored = await storeIssuedToken(sock.authState.keys, result, tcJid, getLIDForPN)
+			report.steps.tokenIssuance.stored = stored
+			log('ISSUE-TOKEN-RESULT', stored)
+		} catch (e) {
+			report.steps.tokenIssuance = {
+				issueJid,
+				timestamp: ts,
+				error: e.message,
+				statusCode: e?.output?.statusCode,
+			}
+			log('ISSUE-TOKEN-ERROR', e.message)
+		}
+		report.steps.tcTokenAfterIssue = await readToken(sock.authState.keys, tcJid)
+		log('TCTOKEN-AFTER-ISSUE', report.steps.tcTokenAfterIssue)
+		if (!report.steps.tokenIssuance.stored?.stored || !report.steps.tcTokenAfterIssue.present) {
+			throw new Error('mode patched dibatalkan: tc-token tidak berhasil diterbitkan dan disimpan; pesan tidak dikirim')
+		}
+	}
+
+	// --- langkah 5: kirim SATU pesan tes ----------------------------------
+	const receipts = []
+	const recordReceipts = (updates, event) => {
+		// Kedua event Baileys mengirim daftar pembaruan, bukan objek berisi messages.
+		for (const item of Array.isArray(updates) ? updates : []) {
+			if (item.key?.id) {
+				receipts.push({
+					id: item.key.id,
+					event,
+					status: item.update?.status,
+					receiptType: item.receipt?.type,
+					at: new Date().toISOString(),
+				})
+			}
+		}
+	}
+	sock.ev.on('messages.update', (updates) => recordReceipts(updates, 'messages.update'))
+	sock.ev.on('message-receipt.update', (updates) => recordReceipts(updates, 'message-receipt.update'))
+
+	const t0 = Date.now()
+	try {
+		const res = await sock.sendMessage(targetPnJid, { text: messageText })
+		report.send = { ok: true, id: res?.key?.id, remoteJid: res?.key?.remoteJid, ms: Date.now() - t0 }
+		log('SEND-OK', report.send)
+	} catch (e) {
+		report.send = {
+			ok: false,
+			ms: Date.now() - t0,
+			errorMessage: e?.message,
+			statusCode: e?.output?.statusCode,
+			stackTop: e?.stack?.split('\n').slice(0, 5),
+		}
+		log('SEND-ERROR', report.send)
+	}
+
+	// Beri waktu agar receipt sempat diterima.
+	await new Promise((r) => setTimeout(r, 15_000))
+	report.send.receipts = receipts
+
+	// --- langkah 6: periksa keadaan token dan LID setelah pengiriman -------
+	report.steps.tcTokenAfterSend = await readToken(sock.authState.keys, tcJid)
+	try {
+		report.steps.lidAfterSend = { lid: (await getLIDForPN(targetPnJid)) || null }
+	} catch (e) {
+		report.steps.lidAfterSend = { error: e.message }
+	}
+	log('TCTOKEN-AFTER-SEND', report.steps.tcTokenAfterSend)
+	log('LID-AFTER-SEND', report.steps.lidAfterSend)
+
+	// --- tulis laporan -----------------------------------------------------
+	const fname = `probe-report-${mode}-${target}-${new Date().toISOString().replace(/[:.]/g, '-')}.json`
+	fs.writeFileSync(path.join(process.cwd(), fname), JSON.stringify(report, null, 2))
+	console.log(`\n== RINGKASAN ==`)
+	console.log(`mode            : ${mode}`)
+	console.log(`target ada di WA: ${targetExists}`)
+	console.log(`LID ter-resolve : ${lid || '(tidak ada)'}`)
+	console.log(`tc-token sebelum: ${report.steps.tcTokenBefore.present ? `ada (${report.steps.tcTokenBefore.tokenBytes} byte, umur ~${report.steps.tcTokenBefore.ageDays} hari)` : 'TIDAK ADA'}`)
+	if (mode === 'patched') {
+		console.log(`tc-token sesudah issue: ${report.steps.tcTokenAfterIssue?.present ? 'ada' : 'TIDAK ADA'}`)
+	}
+	console.log(`kirim           : ${report.send.ok ? `BERHASIL (id ${report.send.id})` : `GAGAL — ${report.send.errorMessage}`}`)
+	console.log(`laporan         : ${fname}\n`)
+
+	try {
+		sock.end()
+	} catch (e) {
+		console.error(`[SOCKET-CLOSE-ERROR] ${e.message}`)
+	}
+	process.exit(report.send.ok ? 0 : 2)
+}
+
+main().catch((e) => {
+	console.error(`\n[PROBE-FAILED] ${e.message}`)
+	report.fatalError = e.message
+	report.fatalErrorDetails = {
+		name: e?.name,
+		statusCode: e?.output?.statusCode,
+		code: e?.code,
+		stackTop: e?.stack?.split('\n').slice(0, 5),
+	}
+	if (activeSocket) {
+		try {
+			activeSocket.end()
+		} catch (closeError) {
+			console.error(`[SOCKET-CLOSE-ERROR] ${closeError.message}`)
+		}
+	}
+	try {
+		fs.writeFileSync(
+			path.join(process.cwd(), `probe-report-${mode}-${target}-FAILED.json`),
+			JSON.stringify(report, null, 2),
+		)
+	} catch (writeError) {
+		console.error(`[PROBE-REPORT-ERROR] gagal menulis laporan kegagalan: ${writeError.message}`)
+	}
+	process.exit(1)
+})

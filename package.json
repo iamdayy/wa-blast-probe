@@ -1,0 +1,1 @@
+{"dependencies":{"@whiskeysockets/baileys":"^7.0.1","pino":"^9.0.0"},"description":"Standalone Baileys probe: reproduce the 479 / tc-token send issues (WA Blast project) and test the pre-issuance patch.","engines":{"node":">=18"},"name":"wa-blast-probe","private":true,"scripts":{"probe":"node probe.mjs"},"type":"module","version":"1.0.0"}
