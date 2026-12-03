@@ -124,6 +124,43 @@ function tokenAgeDays(timestamp) {
 	return Math.round((Date.now() / 1000 - Number(timestamp)) / 86400)
 }
 
+// Apakah timestamp token sudah kedaluwarsa (aturan bucket 7 hari × 4 Baileys).
+function isTokenExpired(timestamp) {
+	if (timestamp === null || timestamp === undefined) return true
+	const ts = typeof timestamp === 'string' ? parseInt(timestamp) : timestamp
+	if (isNaN(ts)) return true
+	const now = Math.floor(Date.now() / 1000)
+	const currentBucket = Math.floor(now / 604800)
+	const cutoffBucket = currentBucket - (4 - 1)
+	return ts < cutoffBucket * 604800
+}
+
+// "tokencontact" = catatan (entry) per kontak di store `tctoken` Baileys.
+// DUA hal berbeda — jangan disamakan dengan tc-token:
+//  - tokencontact: entry-nya ({ token, timestamp, senderTimestamp }), key LID.
+//    Invalid = tidak ada entry (missing) atau timestamp kedaluwarsa (expired).
+//  - tc-token: bytes token yang ditempel ke stanza pesan sebagai node <tctoken>
+//    (messages-send.js:806, 823-829). Invalid = tidak ditempel, atau server menolak.
+async function tokenContactState(keys, jid) {
+	try {
+		const data = await keys.get('tctoken', [jid])
+		const entry = data?.[jid]
+		if (!entry?.token?.length) return { jid, status: 'missing', present: false }
+		const expired = isTokenExpired(entry.timestamp)
+		return {
+			jid,
+			status: expired ? 'expired' : 'valid',
+			present: true,
+			tokenBytes: entry.token.length,
+			timestamp: entry.timestamp,
+			ageDays: tokenAgeDays(entry.timestamp),
+			senderTimestamp: entry.senderTimestamp,
+		}
+	} catch (e) {
+		return { jid, status: 'missing', present: false, readError: e.message }
+	}
+}
+
 async function readToken(keys, jid) {
 	try {
 		const data = await keys.get('tctoken', [jid])
@@ -351,13 +388,25 @@ async function main() {
 	}
 	log('LID', report.steps.lid)
 
-	// --- langkah 3: periksa tc-token yang sudah tersimpan untuk penerima ---
+	// --- langkah 3: periksa tc-token + tokencontact untuk penerima ---------
+	// tokencontact = entry per kontak; tc-token = bytes yang ditempel ke pesan.
 	const tcJid = lid ? jidNormalizedUser(lid) : targetPnJid
 	report.steps.tcTokenBefore = await readToken(sock.authState.keys, tcJid)
+	report.steps.tokenContact = await tokenContactState(sock.authState.keys, tcJid)
+	report.steps.tcToken = {
+		jid: tcJid,
+		present: report.steps.tokenContact.present && (report.steps.tokenContact.tokenBytes ?? 0) > 0,
+		tokenBytes: report.steps.tokenContact.tokenBytes ?? 0,
+		attachedToMessage: report.steps.tokenContact.status === 'valid',
+		note: 'penempelan juga tergantung server prop privacyTokenOn1to1',
+	}
 	if (tcJid !== targetPnJid) {
 		report.steps.tcTokenBeforePn = await readToken(sock.authState.keys, targetPnJid)
+		report.steps.tokenContactPn = await tokenContactState(sock.authState.keys, targetPnJid)
 	}
 	log('TCTOKEN-BEFORE', report.steps.tcTokenBefore)
+	log('TOKENCONTACT-BEFORE', report.steps.tokenContact)
+	log('TC-TOKEN', report.steps.tcToken)
 	// Mode patched hanya valid bila token awal belum ada dan dapat diperiksa.
 	if (mode === 'patched' && report.steps.tcTokenBefore.readError) {
 		throw new Error(
@@ -435,10 +484,13 @@ async function main() {
 
 	// Beri waktu agar receipt sempat diterima.
 	await new Promise((r) => setTimeout(r, 15_000))
-	report.send.receipts = receipts
+	// Hanya receipt pesan probe ini — history sync juga memancarkan messages.update
+	// untuk chat lain, jadi saring yang bukan id pesan kita.
+	report.send.receipts = receipts.filter((r) => r.id === report.send.id)
 
 	// --- langkah 6: periksa keadaan token dan LID setelah pengiriman -------
 	report.steps.tcTokenAfterSend = await readToken(sock.authState.keys, tcJid)
+	report.steps.tokenContactAfterSend = await tokenContactState(sock.authState.keys, tcJid)
 	try {
 		report.steps.lidAfterSend = { lid: (await getLIDForPN(targetPnJid)) || null }
 	} catch (e) {
@@ -455,6 +507,8 @@ async function main() {
 	console.log(`target ada di WA: ${targetExists}`)
 	console.log(`LID ter-resolve : ${lid || '(tidak ada)'}`)
 	console.log(`tc-token sebelum: ${report.steps.tcTokenBefore.present ? `ada (${report.steps.tcTokenBefore.tokenBytes} byte, umur ~${report.steps.tcTokenBefore.ageDays} hari)` : 'TIDAK ADA'}`)
+	console.log(`tokencontact sebelum: ${report.steps.tokenContact.status}`)
+	console.log(`tc-token ditempel ke pesan: ${report.steps.tcToken.attachedToMessage ? 'YA' : 'TIDAK'}`)
 	if (mode === 'patched') {
 		console.log(`tc-token sesudah issue: ${report.steps.tcTokenAfterIssue?.present ? 'ada' : 'TIDAK ADA'}`)
 	}

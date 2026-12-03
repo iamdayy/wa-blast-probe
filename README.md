@@ -7,7 +7,7 @@ bisa diperbaiki di core lib Baileys, **tanpa** membangun sistem lengkapnya.
 
 1. Buat sesi WhatsApp via **pairing code** (nomor fresh).
 2. Memastikan sesi cocok dengan `--sender`; untuk SATU nomor tujuan, cek `onWhatsApp`,
-   resolve **LID**, dan baca **tc-token** yang tersimpan.
+   resolve **LID**, dan baca **tokencontact** + **tc-token** yang tersimpan.
 3. Kirim SATU pesan tes, catat hasil pemanggilan `sendMessage` (id atau error) dan
    receipt jika diterima.
 
@@ -57,11 +57,27 @@ Kode jangan diserahkan sebelum kesepakatan bayaran + pembayaran pertama jelas
 - `onWhatsApp.exists = false` → nomor tidak terverifikasi sebagai akun WA; probe berhenti tanpa mengirim.
 - `lid = null` → PN tidak bisa dipetakan ke LID (masalah addressing → kandidat penyebab 479).
 - `tcTokenBefore.present = false` + kirim gagal → pesan pertama berangkat tanpa token.
+- **Dua hal berbeda, jangan disamakan:**
+  - **`tokencontact`** = catatan (entry) per kontak di store `tctoken` Baileys
+    (key-nya LID, isi `{ token, timestamp, senderTimestamp }`).
+    Di laporan JSON bagiannya `tokenContact` (`tokenContactAfterSend`),
+    status `missing` (tidak ada entry), `expired` (timestamp kedaluwarsa,
+    aturan ~28 hari), atau `valid`. "tokencontact invalid" = `missing`
+    atau `expired`.
+  - **`tc-token`** = bytes token yang ditempel ke stanza pesan sebagai node
+    `<tctoken>` (di laporan: `tcToken`, `attachedToMessage`).
+    "tc-token invalid" = tidak ada bytes yang ditempel (karena tokencontact
+    invalid), atau server menolak tokennya. Alurnya: tokencontact invalid →
+    pesan pertama ke non-kontak berangkat tanpa tc-token → server menolak
+    dengan **479** (atau **463** "missing tctoken for contact" di sisi terima).
+  - Di mode `baseline` pesan pertama tetap dikirim tanpa token, di mode
+    `patched` token diterbitkan dulu sebelum kirim.
 - `patched` berhasil sementara `baseline` gagal pada pengujian terisolasi yang sebanding
   → mendukung hipotesis pre-issue token, tetapi belum membuktikannya sendirian. Ulangi
   pengujian sebelum menyimpulkan patch produksi diperlukan.
 - `send.receipts` mencatat update pesan/receipt yang diterima selama 15 detik setelah pengiriman;
   receipt yang tidak muncul dalam jendela itu tidak membuktikan bahwa pesan gagal terkirim.
+  Hanya receipt untuk id pesan probe sendiri yang dicatat (update dari history sync disaring).
 - Koneksi tertutup `403`/`503` → kemungkinan penolakan/enforcement dari server.
   Hentikan pengujian dan tinjau kebijakan WhatsApp; jangan mencoba menghindarinya
   dengan rotasi nomor atau proxy.
