@@ -11,13 +11,14 @@ bisa diperbaiki di core lib Baileys, **tanpa** membangun sistem lengkapnya.
 3. Kirim SATU pesan tes, catat hasil pemanggilan `sendMessage` (id atau error) dan
    receipt jika diterima.
 
-## Tiga mode
+## Empat mode
 
 | Mode | Artinya |
 |---|---|
 | `baseline` | Perilaku stock Baileys 7.x. Token tc-token baru diterbitkan **setelah** pesan pertama terkirim — jadi pesan pertama ke nomor non-kontak berangkat **tanpa** tc-token. Ini hipotesis penyebab gagal. |
 | `patched` | Sebelum kirim, terbitkan dulu privacy token ke penerima (`issuePrivacyTokens`) dan simpan. Pengiriman dibatalkan bila token tidak berhasil disimpan. Ini ide patch core-lib-nya, diuji **tanpa fork Baileys**. |
 | `diagnose` | **Tidak mengirim pesan.** Hanya mencoba `issuePrivacyTokens` ke JID nomor telepon dan JID LID, mencatat hasil IQ mentah dari server, server props, dan keadaan token sebelum/sesudah. Aman untuk nomor fresh: tidak ada yang terkirim, nomor tidak terbakar. |
+| `triggers` | **Tidak mengirim pesan.** Menguji apakah interaksi non-pesan (presence subscribe, foto profil, status, profil bisnis, simpan kontak via app state) memicu lawan/server menerbitkan tc-token untuk kita sebelum pesan pertama. Keadaan token diperiksa setelah tiap aksi; rangkaian berhenti begitu token muncul agar pemicunya jelas. |
 
 ### Temuan 16 Des 2026 (mode patched, sender fresh → non-kontak)
 
@@ -25,10 +26,15 @@ bisa diperbaiki di core lib Baileys, **tanpa** membangun sistem lengkapnya.
 dengan IQ **tanpa node `<tokens>`** — tidak ada bytes token yang
 dikembalikan, jadi tidak ada yang bisa disimpan sebelum kirim. Ini bukan
 bug probe: `storeTcTokensFromIqResult` bawaan Baileys juga mengharapkan
-node `<tokens>` dan diam saja kalau tidak ada. Dugaan terkuat: server
-hanya menerbitkan trusted-contact token untuk relasi yang sudah ada.
-Mode `diagnose` dibuat untuk memisahkan variabelnya (bentuk JID, isi IQ
-mentah, akun fresh vs mapan) tanpa membakar nomor.
+node `<tokens>` dan diam saja kalau tidak ada. Dari source Baileys:
+tc-token yang ditempel pengirim adalah token yang diterbitkan **lawan
+bicara** dan tiba lewat notifikasi `privacy_token` setelah kontak
+pertama; `issuePrivacyTokens` menerbitkan token **untuk penerima**,
+bukan menghasilkan token untuk ditempel. Terkonfirmasi 16 Des 2026
+malam: mode `diagnose` dari akun mapan memberi hasil identik (IQ kosong
+ke JID nomor telepon dan JID LID). Jadi pre-issue sebelum pesan pertama
+ke non-kontak tidak bisa menambal 479/ban. Mode `triggers` menguji
+celah terakhir: pemicu token dari interaksi non-pesan.
 
 ## Cara jalan
 
@@ -47,6 +53,9 @@ node probe.mjs --sender 62812xxxx --target 62819xxxx --mode patched
 
 # 5. Diagnose: issue token saja, tanpa kirim pesan (nomor tidak terbakar)
 node probe.mjs --sender 62812xxxx --target 62819xxxx --mode diagnose --auth ./auth_info_diagnose
+
+# 6. Triggers: uji pemicu token non-pesan, tanpa kirim pesan
+node probe.mjs --sender 62812xxxx --target 62819xxxx --mode triggers --auth ./auth_info_triggers
 ```
 
 - `--sender`: nomor pengirim (fresh, dari virtusimotp — Tomy yang supply topup).

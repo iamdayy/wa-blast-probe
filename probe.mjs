@@ -29,6 +29,13 @@
  *                     Latar belakang (16 Des 2026): issue dari sender fresh ke
  *                     non-kontak dibalas server dengan IQ TANPA node <tokens>,
  *                     jadi tidak ada token yang bisa disimpan sebelum kirim.
+ *                     Terkonfirmasi juga dari akun mapan di hari yang sama.
+ *   --mode triggers : TIDAK mengirim pesan. Menguji apakah interaksi
+ *                     non-pesan (presence subscribe, foto profil, status,
+ *                     profil bisnis, simpan kontak via app state) memicu
+ *                     server/lawan menerbitkan tc-token untuk kita sebelum
+ *                     pesan pertama. Keadaan token diperiksa setelah tiap aksi.
+ *                     Aman untuk nomor fresh: tidak ada pesan yang terkirim.
  *
  * Jalankan sekali untuk setiap target (kontak vs non-kontak), misalnya:
  *   node probe.mjs --sender 62812xxxx --target 62819xxxx --mode baseline
@@ -83,11 +90,13 @@ wa-blast-probe — probe kirim pesan Baileys (issue 479 + tc-token)
   node probe.mjs --sender 62812xxxx --target 62819xxxx --mode baseline
   node probe.mjs --sender 62812xxxx --target 62819xxxx --mode patched [--message "teks"]
   node probe.mjs --sender 62812xxxx --target 62819xxxx --mode diagnose
+  node probe.mjs --sender 62812xxxx --target 62819xxxx --mode triggers
 
   --sender   nomor pengirim (fresh, dari virtusimotp) — format internasional, mis. 6281234567890
   --target   nomor tujuan (satu per jalan; ulangi untuk kontak vs non-kontak)
-  --mode     baseline | patched | diagnose   (default: baseline)
+  --mode     baseline | patched | diagnose | triggers   (default: baseline)
              diagnose tidak mengirim pesan; hanya issue token + catat IQ mentah
+             triggers tidak mengirim pesan; uji pemicu token non-pesan
   --message  teks pesan tes (default: "Probe DayDev ...")
   --auth     folder sesi (default: ./auth_info)
 
@@ -104,8 +113,8 @@ if (args.help) {
 const sender = normPhone(args.sender || process.env.SENDER_NUMBER, 'sender')
 const target = normPhone(args.target || process.env.TARGET_NUMBER, 'target')
 const mode = (args.mode || process.env.PROBE_MODE || 'baseline').toLowerCase()
-if (!['baseline', 'patched', 'diagnose'].includes(mode))
-	throw new Error(`mode harus baseline, patched, atau diagnose, bukan: ${mode}`)
+if (!['baseline', 'patched', 'diagnose', 'triggers'].includes(mode))
+	throw new Error(`mode harus baseline, patched, diagnose, atau triggers, bukan: ${mode}`)
 const messageText =
 	args.message || process.env.PROBE_MESSAGE || `Probe DayDev — tes kirim [${mode}] ${new Date().toISOString()}`
 const authFolder = args.auth || './auth_info'
@@ -484,6 +493,99 @@ async function main() {
 		}
 		console.log(`tc-token sesudah diagnose: ${report.steps.tcTokenAfterDiagnose.present ? 'ada' : 'TIDAK ADA'}`)
 		console.log(`pesan dikirim: TIDAK (mode diagnose)`)
+		console.log(`laporan         : ${fname}\n`)
+		try {
+			sock.end()
+		} catch (e) {
+			console.error(`[SOCKET-CLOSE-ERROR] ${e.message}`)
+		}
+		process.exit(0)
+	}
+
+	// --- mode triggers: uji pemicu token non-pesan, TANPA mengirim pesan --
+	// tc-token diterbitkan lawan bicara dan tiba lewat notifikasi setelah
+	// kontak pertama. Mode ini menguji apakah interaksi non-pesan bisa
+	// memicu penerbitan itu lebih dulu. Keadaan token diperiksa setelah
+	// tiap aksi, dengan jeda agar notifikasi sempat tiba dan tersimpan.
+	if (mode === 'triggers') {
+		report.steps.messageSend = { attempted: false, disabled: true }
+		const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+		const waitMs = Number(args.wait || 8000)
+		const actions = [
+			{
+				label: 'presenceSubscribe',
+				run: () => sock.presenceSubscribe(targetPnJid),
+			},
+			{
+				label: 'profilePictureUrl',
+				run: async () => {
+					const url = await sock.profilePictureUrl(targetPnJid, 'image')
+					return { hasUrl: !!url }
+				},
+			},
+			{
+				label: 'fetchStatus',
+				run: async () => {
+					const st = await sock.fetchStatus(targetPnJid)
+					return { hasStatus: !!st?.status }
+				},
+			},
+			{
+				label: 'getBusinessProfile',
+				run: async () => {
+					const bp = await sock.getBusinessProfile(targetPnJid)
+					return { hasBusinessProfile: !!bp }
+				},
+			},
+			{
+				label: 'addOrEditContact',
+				run: () =>
+					sock.addOrEditContact(targetPnJid, {
+						fullName: 'Probe Target',
+						firstName: 'Probe',
+						saveOnPrimaryAddressbook: true,
+						pnJid: targetPnJid,
+						...(lid ? { lidJid: jidNormalizedUser(lid) } : {}),
+					}),
+			},
+		]
+		report.steps.triggerAttempts = []
+		for (const action of actions) {
+			log('TRIGGER', `${action.label} ke ${targetPnJid}...`)
+			const entry = { label: action.label }
+			try {
+				const detail = await action.run()
+				entry.ok = true
+				if (detail && typeof detail === 'object') entry.detail = detail
+			} catch (e) {
+				entry.ok = false
+				entry.error = e.message
+				entry.statusCode = e?.output?.statusCode
+			}
+			await sleep(waitMs)
+			entry.tcTokenAfter = await readToken(sock.authState.keys, tcJid)
+			entry.tokenContactAfter = await tokenContactState(sock.authState.keys, tcJid)
+			report.steps.triggerAttempts.push(entry)
+			log('TRIGGER-RESULT', entry)
+			if (entry.tcTokenAfter.present) {
+				log('TRIGGER', `tc-token MUNCUL setelah ${action.label}; hentikan rangkaian agar pemicunya jelas`)
+				break
+			}
+		}
+		// Jeda akhir: notifikasi token bisa tiba terlambat.
+		await sleep(waitMs)
+		report.steps.tcTokenAfterTriggers = await readToken(sock.authState.keys, tcJid)
+		report.steps.tokenContactAfterTriggers = await tokenContactState(sock.authState.keys, tcJid)
+		const fname = `probe-report-triggers-${target}-${new Date().toISOString().replace(/[:.]/g, '-')}.json`
+		fs.writeFileSync(path.join(process.cwd(), fname), JSON.stringify(report, null, 2))
+		console.log(`\n== RINGKASAN TRIGGERS ==`)
+		for (const a of report.steps.triggerAttempts) {
+			console.log(
+				`${a.label}: ${a.ok ? 'ok' : `ERROR ${a.error}`}, tc-token sesudahnya: ${a.tcTokenAfter.present ? 'ADA' : 'TIDAK ADA'}`,
+			)
+		}
+		console.log(`tc-token akhir: ${report.steps.tcTokenAfterTriggers.present ? 'ada' : 'TIDAK ADA'}`)
+		console.log(`pesan dikirim: TIDAK (mode triggers)`)
 		console.log(`laporan         : ${fname}\n`)
 		try {
 			sock.end()
