@@ -19,6 +19,7 @@ bisa diperbaiki di core lib Baileys, **tanpa** membangun sistem lengkapnya.
 | `patched` | Sebelum kirim, terbitkan dulu privacy token ke penerima (`issuePrivacyTokens`) dan simpan. Pengiriman dibatalkan bila token tidak berhasil disimpan. Ini ide patch core-lib-nya, diuji **tanpa fork Baileys**. |
 | `diagnose` | **Tidak mengirim pesan.** Hanya mencoba `issuePrivacyTokens` ke JID nomor telepon dan JID LID, mencatat hasil IQ mentah dari server, server props, dan keadaan token sebelum/sesudah. Aman untuk nomor fresh: tidak ada yang terkirim, nomor tidak terbakar. |
 | `triggers` | **Tidak mengirim pesan.** Menguji apakah interaksi non-pesan (presence subscribe, foto profil, status, profil bisnis, simpan kontak via app state) memicu lawan/server menerbitkan tc-token untuk kita sebelum pesan pertama. Keadaan token diperiksa setelah tiap aksi; rangkaian berhenti begitu token muncul agar pemicunya jelas. |
+| `save-contact` | Reproduce simpan nomor: target disimpan sebagai kontak via app state, app state di-resync, lalu keadaan token dipantau berkala (default 12 × 10 detik). Pesan hanya dikirim bila `--send true` diberikan eksplisit. |
 
 ### Temuan 16 Des 2026 (mode patched, sender fresh → non-kontak)
 
@@ -56,6 +57,9 @@ node probe.mjs --sender 62812xxxx --target 62819xxxx --mode diagnose --auth ./au
 
 # 6. Triggers: uji pemicu token non-pesan, tanpa kirim pesan
 node probe.mjs --sender 62812xxxx --target 62819xxxx --mode triggers --auth ./auth_info_triggers
+
+# 7. Save-contact: reproduce simpan nomor dulu, pantau token (tanpa kirim)
+node probe.mjs --sender 62812xxxx --target 62819xxxx --mode save-contact --auth ./auth_info_save
 ```
 
 - `--sender`: nomor pengirim (fresh, dari virtusimotp — Tomy yang supply topup).

@@ -91,12 +91,15 @@ wa-blast-probe — probe kirim pesan Baileys (issue 479 + tc-token)
   node probe.mjs --sender 62812xxxx --target 62819xxxx --mode patched [--message "teks"]
   node probe.mjs --sender 62812xxxx --target 62819xxxx --mode diagnose
   node probe.mjs --sender 62812xxxx --target 62819xxxx --mode triggers
+  node probe.mjs --sender 62812xxxx --target 62819xxxx --mode save-contact [--send true]
 
   --sender   nomor pengirim (fresh, dari virtusimotp) — format internasional, mis. 6281234567890
   --target   nomor tujuan (satu per jalan; ulangi untuk kontak vs non-kontak)
-  --mode     baseline | patched | diagnose | triggers   (default: baseline)
+  --mode     baseline | patched | diagnose | triggers | save-contact   (default: baseline)
              diagnose tidak mengirim pesan; hanya issue token + catat IQ mentah
              triggers tidak mengirim pesan; uji pemicu token non-pesan
+             save-contact menyimpan target sebagai kontak lalu memantau token;
+             pesan hanya dikirim bila --send true
   --message  teks pesan tes (default: "Probe DayDev ...")
   --auth     folder sesi (default: ./auth_info)
 
@@ -113,8 +116,8 @@ if (args.help) {
 const sender = normPhone(args.sender || process.env.SENDER_NUMBER, 'sender')
 const target = normPhone(args.target || process.env.TARGET_NUMBER, 'target')
 const mode = (args.mode || process.env.PROBE_MODE || 'baseline').toLowerCase()
-if (!['baseline', 'patched', 'diagnose', 'triggers'].includes(mode))
-	throw new Error(`mode harus baseline, patched, diagnose, atau triggers, bukan: ${mode}`)
+if (!['baseline', 'patched', 'diagnose', 'triggers', 'save-contact'].includes(mode))
+	throw new Error(`mode harus baseline, patched, diagnose, triggers, atau save-contact, bukan: ${mode}`)
 const messageText =
 	args.message || process.env.PROBE_MESSAGE || `Probe DayDev — tes kirim [${mode}] ${new Date().toISOString()}`
 const authFolder = args.auth || './auth_info'
@@ -586,6 +589,84 @@ async function main() {
 		}
 		console.log(`tc-token akhir: ${report.steps.tcTokenAfterTriggers.present ? 'ada' : 'TIDAK ADA'}`)
 		console.log(`pesan dikirim: TIDAK (mode triggers)`)
+		console.log(`laporan         : ${fname}\n`)
+		try {
+			sock.end()
+		} catch (e) {
+			console.error(`[SOCKET-CLOSE-ERROR] ${e.message}`)
+		}
+		process.exit(0)
+	}
+
+	// --- mode save-contact: reproduce simpan nomor dulu, TANPA kirim ------
+	// Menguji klaim bahwa menyimpan nomor tujuan sebagai kontak sebelum
+	// kirim membuat tc-token tersedia. Kontak disimpan via app state,
+	// lalu keadaan token dipantau berkala. Pesan hanya dikirim bila
+	// --send true diberikan secara eksplisit.
+	if (mode === 'save-contact') {
+		const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+		const pollMs = Number(args.poll || 10000)
+		const polls = Number(args.polls || 12)
+		report.steps.messageSend = { attempted: false, disabled: args.send !== 'true' }
+		log('SAVE-CONTACT', `menyimpan ${targetPnJid} sebagai kontak...`)
+		try {
+			await sock.addOrEditContact(targetPnJid, {
+				fullName: 'Probe Target',
+				firstName: 'Probe',
+				saveOnPrimaryAddressbook: true,
+				pnJid: targetPnJid,
+				...(lid ? { lidJid: jidNormalizedUser(lid) } : {}),
+			})
+			report.steps.contactSaved = { ok: true }
+		} catch (e) {
+			report.steps.contactSaved = { ok: false, error: e.message, statusCode: e?.output?.statusCode }
+		}
+		log('SAVE-CONTACT-RESULT', report.steps.contactSaved)
+		try {
+			await sock.resyncAppState(['regular'])
+			report.steps.appStateResync = { ok: true }
+		} catch (e) {
+			report.steps.appStateResync = { ok: false, error: e.message }
+		}
+		report.steps.tokenPolls = []
+		for (let i = 1; i <= polls; i++) {
+			await sleep(pollMs)
+			const entry = {
+				poll: i,
+				afterMs: i * pollMs,
+				tcToken: await readToken(sock.authState.keys, tcJid),
+				tokenContact: await tokenContactState(sock.authState.keys, tcJid),
+			}
+			report.steps.tokenPolls.push(entry)
+			log('TOKEN-POLL', entry)
+			if (entry.tcToken.present) break
+		}
+		report.steps.tcTokenAfterSaveContact = await readToken(sock.authState.keys, tcJid)
+		report.steps.tokenContactAfterSaveContact = await tokenContactState(sock.authState.keys, tcJid)
+		if (args.send === 'true') {
+			report.steps.messageSend = { attempted: true, disabled: false }
+			const sentAt = Date.now()
+			try {
+				const res = await sock.sendMessage(targetPnJid, { text: messageText })
+				report.send = { ok: true, messageId: res?.key?.id, status: res?.status, latencyMs: Date.now() - sentAt }
+			} catch (e) {
+				report.send = { ok: false, error: e.message, statusCode: e?.output?.statusCode, latencyMs: Date.now() - sentAt }
+			}
+			log('SEND-RESULT', report.send)
+			await sleep(15000)
+			report.steps.tcTokenAfterSend = await readToken(sock.authState.keys, tcJid)
+			report.steps.tokenContactAfterSend = await tokenContactState(sock.authState.keys, tcJid)
+		}
+		const fname = `probe-report-save-contact-${target}-${new Date().toISOString().replace(/[:.]/g, '-')}.json`
+		fs.writeFileSync(path.join(process.cwd(), fname), JSON.stringify(report, null, 2))
+		console.log(`\n== RINGKASAN SAVE-CONTACT ==`)
+		console.log(`kontak tersimpan: ${report.steps.contactSaved.ok ? 'YA' : `GAGAL ${report.steps.contactSaved.error}`}`)
+		console.log(`tc-token setelah simpan kontak + pantau: ${report.steps.tcTokenAfterSaveContact.present ? 'ADA' : 'TIDAK ADA'}`)
+		console.log(`pesan dikirim: ${report.steps.messageSend.attempted ? 'YA' : 'TIDAK'}`)
+		if (report.steps.messageSend.attempted) {
+			console.log(`hasil kirim: ${report.send.ok ? `ok (${report.send.messageId})` : `ERROR ${report.send.error}`}`)
+			console.log(`tc-token setelah kirim: ${report.steps.tcTokenAfterSend.present ? 'ADA' : 'TIDAK ADA'}`)
+		}
 		console.log(`laporan         : ${fname}\n`)
 		try {
 			sock.end()
