@@ -11,12 +11,24 @@ bisa diperbaiki di core lib Baileys, **tanpa** membangun sistem lengkapnya.
 3. Kirim SATU pesan tes, catat hasil pemanggilan `sendMessage` (id atau error) dan
    receipt jika diterima.
 
-## Dua mode
+## Tiga mode
 
 | Mode | Artinya |
 |---|---|
 | `baseline` | Perilaku stock Baileys 7.x. Token tc-token baru diterbitkan **setelah** pesan pertama terkirim — jadi pesan pertama ke nomor non-kontak berangkat **tanpa** tc-token. Ini hipotesis penyebab gagal. |
 | `patched` | Sebelum kirim, terbitkan dulu privacy token ke penerima (`issuePrivacyTokens`) dan simpan. Pengiriman dibatalkan bila token tidak berhasil disimpan. Ini ide patch core-lib-nya, diuji **tanpa fork Baileys**. |
+| `diagnose` | **Tidak mengirim pesan.** Hanya mencoba `issuePrivacyTokens` ke JID nomor telepon dan JID LID, mencatat hasil IQ mentah dari server, server props, dan keadaan token sebelum/sesudah. Aman untuk nomor fresh: tidak ada yang terkirim, nomor tidak terbakar. |
+
+### Temuan 16 Des 2026 (mode patched, sender fresh → non-kontak)
+
+`issuePrivacyTokens` dari sender fresh ke nomor non-kontak dibalas server
+dengan IQ **tanpa node `<tokens>`** — tidak ada bytes token yang
+dikembalikan, jadi tidak ada yang bisa disimpan sebelum kirim. Ini bukan
+bug probe: `storeTcTokensFromIqResult` bawaan Baileys juga mengharapkan
+node `<tokens>` dan diam saja kalau tidak ada. Dugaan terkuat: server
+hanya menerbitkan trusted-contact token untuk relasi yang sudah ada.
+Mode `diagnose` dibuat untuk memisahkan variabelnya (bentuk JID, isi IQ
+mentah, akun fresh vs mapan) tanpa membakar nomor.
 
 ## Cara jalan
 
@@ -32,6 +44,9 @@ node probe.mjs --sender 62812xxxx --target 62819xxxx --mode baseline
 
 # 4. Patched ke nomor NON-KONTAK (apakah pre-issue token memperbaikinya?)
 node probe.mjs --sender 62812xxxx --target 62819xxxx --mode patched
+
+# 5. Diagnose: issue token saja, tanpa kirim pesan (nomor tidak terbakar)
+node probe.mjs --sender 62812xxxx --target 62819xxxx --mode diagnose --auth ./auth_info_diagnose
 ```
 
 - `--sender`: nomor pengirim (fresh, dari virtusimotp — Tomy yang supply topup).

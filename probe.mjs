@@ -21,6 +21,14 @@
  *                     (sock.issuePrivacyTokens), lalu menyimpannya agar pesan pertama
  *                     sudah membawa tc-token yang valid.
  *                     Ini menguji gagasan patch core-lib TANPA melakukan fork Baileys.
+ *   --mode diagnose : TIDAK mengirim pesan. Hanya memeriksa keadaan token dan
+ *                     mencoba issuePrivacyTokens ke JID nomor telepon DAN JID LID,
+ *                     mencatat hasil IQ mentah dari server apa adanya.
+ *                     Aman untuk nomor fresh: tidak ada pesan yang terkirim,
+ *                     jadi nomor tidak terbakar.
+ *                     Latar belakang (16 Des 2026): issue dari sender fresh ke
+ *                     non-kontak dibalas server dengan IQ TANPA node <tokens>,
+ *                     jadi tidak ada token yang bisa disimpan sebelum kirim.
  *
  * Jalankan sekali untuk setiap target (kontak vs non-kontak), misalnya:
  *   node probe.mjs --sender 62812xxxx --target 62819xxxx --mode baseline
@@ -74,10 +82,12 @@ wa-blast-probe — probe kirim pesan Baileys (issue 479 + tc-token)
 
   node probe.mjs --sender 62812xxxx --target 62819xxxx --mode baseline
   node probe.mjs --sender 62812xxxx --target 62819xxxx --mode patched [--message "teks"]
+  node probe.mjs --sender 62812xxxx --target 62819xxxx --mode diagnose
 
   --sender   nomor pengirim (fresh, dari virtusimotp) — format internasional, mis. 6281234567890
   --target   nomor tujuan (satu per jalan; ulangi untuk kontak vs non-kontak)
-  --mode     baseline | patched   (default: baseline)
+  --mode     baseline | patched | diagnose   (default: baseline)
+             diagnose tidak mengirim pesan; hanya issue token + catat IQ mentah
   --message  teks pesan tes (default: "Probe DayDev ...")
   --auth     folder sesi (default: ./auth_info)
 
@@ -94,7 +104,8 @@ if (args.help) {
 const sender = normPhone(args.sender || process.env.SENDER_NUMBER, 'sender')
 const target = normPhone(args.target || process.env.TARGET_NUMBER, 'target')
 const mode = (args.mode || process.env.PROBE_MODE || 'baseline').toLowerCase()
-if (!['baseline', 'patched'].includes(mode)) throw new Error(`mode harus baseline atau patched, bukan: ${mode}`)
+if (!['baseline', 'patched', 'diagnose'].includes(mode))
+	throw new Error(`mode harus baseline, patched, atau diagnose, bukan: ${mode}`)
 const messageText =
 	args.message || process.env.PROBE_MESSAGE || `Probe DayDev — tes kirim [${mode}] ${new Date().toISOString()}`
 const authFolder = args.auth || './auth_info'
@@ -116,6 +127,17 @@ let activeSocket
 
 // ---------------------------------------------------------------- fungsi bantu
 const log = (tag, obj) => console.log(`[${tag}]`, typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2))
+
+// Serialisasi node biner hasil IQ apa adanya untuk laporan diagnosis.
+// Bytes token TIDAK dicatat mentah; hanya panjangnya.
+function serializeNode(node) {
+	if (!node || typeof node !== 'object') return node ?? null
+	const out = { tag: node.tag, attrs: node.attrs ?? {} }
+	if (node.content instanceof Uint8Array) out.content = { bytes: node.content.length }
+	else if (Array.isArray(node.content)) out.content = node.content.map(serializeNode)
+	else if (node.content !== undefined) out.content = String(node.content)
+	return out
+}
 const nowSec = () => Math.floor(Date.now() / 1000)
 
 // Hitung umur token; masa berlaku mengikuti aturan bucket 7 hari Baileys (~28 hari).
@@ -407,6 +429,69 @@ async function main() {
 	log('TCTOKEN-BEFORE', report.steps.tcTokenBefore)
 	log('TOKENCONTACT-BEFORE', report.steps.tokenContact)
 	log('TC-TOKEN', report.steps.tcToken)
+
+	// Catat server props yang mengatur perilaku tc-token.
+	report.steps.serverProps = {
+		privacyTokenOn1to1: sock.serverProps?.privacyTokenOn1to1 ?? null,
+		lidTrustedTokenIssueToLid: sock.serverProps?.lidTrustedTokenIssueToLid ?? null,
+	}
+	log('SERVER-PROPS', report.steps.serverProps)
+
+	// --- mode diagnose: issue token saja, TANPA mengirim pesan ------------
+	// Tujuannya memisahkan variabel penolakan server: bentuk JID (nomor
+	// telepon vs LID) dan isi IQ mentah. Nomor pengirim tidak terbakar.
+	if (mode === 'diagnose') {
+		report.steps.messageSend = { attempted: false, disabled: true }
+		const attempts = [{ label: 'pn', issueJid: targetPnJid }]
+		if (lid) attempts.push({ label: 'lid', issueJid: jidNormalizedUser(lid) })
+		report.steps.tokenIssuanceAttempts = []
+		for (const attempt of attempts) {
+			const ts = nowSec()
+			log('DIAGNOSE-ISSUE', `issuePrivacyTokens ke ${attempt.issueJid} (${attempt.label})...`)
+			try {
+				const result = await sock.issuePrivacyTokens([attempt.issueJid], ts)
+				const stored = await storeIssuedToken(sock.authState.keys, result, tcJid, getLIDForPN)
+				const entry = {
+					...attempt,
+					timestamp: ts,
+					rawResult: serializeNode(result),
+					hasTokensNode: !!getBinaryNodeChild(result, 'tokens'),
+					stored,
+					tcTokenAfter: await readToken(sock.authState.keys, tcJid),
+				}
+				report.steps.tokenIssuanceAttempts.push(entry)
+				log('DIAGNOSE-ISSUE-RESULT', entry)
+			} catch (e) {
+				const entry = {
+					...attempt,
+					timestamp: ts,
+					error: e.message,
+					statusCode: e?.output?.statusCode,
+				}
+				report.steps.tokenIssuanceAttempts.push(entry)
+				log('DIAGNOSE-ISSUE-ERROR', entry)
+			}
+		}
+		report.steps.tcTokenAfterDiagnose = await readToken(sock.authState.keys, tcJid)
+		report.steps.tokenContactAfterDiagnose = await tokenContactState(sock.authState.keys, tcJid)
+		const fname = `probe-report-diagnose-${target}-${new Date().toISOString().replace(/[:.]/g, '-')}.json`
+		fs.writeFileSync(path.join(process.cwd(), fname), JSON.stringify(report, null, 2))
+		console.log(`\n== RINGKASAN DIAGNOSE ==`)
+		for (const a of report.steps.tokenIssuanceAttempts) {
+			console.log(
+				`issue ke ${a.label} (${a.issueJid}): ${a.error ? `ERROR ${a.error}` : `node <tokens> ${a.hasTokensNode ? 'ADA' : 'TIDAK ADA'}, tersimpan: ${a.stored?.stored ? 'YA' : 'TIDAK'}`}`,
+			)
+		}
+		console.log(`tc-token sesudah diagnose: ${report.steps.tcTokenAfterDiagnose.present ? 'ada' : 'TIDAK ADA'}`)
+		console.log(`pesan dikirim: TIDAK (mode diagnose)`)
+		console.log(`laporan         : ${fname}\n`)
+		try {
+			sock.end()
+		} catch (e) {
+			console.error(`[SOCKET-CLOSE-ERROR] ${e.message}`)
+		}
+		process.exit(0)
+	}
 	// Mode patched hanya valid bila token awal belum ada dan dapat diperiksa.
 	if (mode === 'patched' && report.steps.tcTokenBefore.readError) {
 		throw new Error(
@@ -427,7 +512,13 @@ async function main() {
 		log('ISSUE-TOKEN', `menerbitkan tc-token dulu ke ${issueJid} (issueToLid=${issueToLid})...`)
 		try {
 			const result = await sock.issuePrivacyTokens([issueJid], ts)
-			report.steps.tokenIssuance = { issueJid, timestamp: ts, resultTag: result?.tag }
+			report.steps.tokenIssuance = {
+				issueJid,
+				timestamp: ts,
+				resultTag: result?.tag,
+				rawResult: serializeNode(result),
+				hasTokensNode: !!getBinaryNodeChild(result, 'tokens'),
+			}
 			const stored = await storeIssuedToken(sock.authState.keys, result, tcJid, getLIDForPN)
 			report.steps.tokenIssuance.stored = stored
 			log('ISSUE-TOKEN-RESULT', stored)
@@ -445,6 +536,19 @@ async function main() {
 		if (!report.steps.tokenIssuance.stored?.stored || !report.steps.tcTokenAfterIssue.present) {
 			throw new Error('mode patched dibatalkan: tc-token tidak berhasil diterbitkan dan disimpan; pesan tidak dikirim')
 		}
+		// Hitung ulang status penempelan SETELAH issue: nilai awal di langkah 3
+		// selalu "tidak ditempel" untuk sesi fresh, jadi ringkasan mode patched
+		// akan salah baca kalau tidak diperbarui di sini sebelum pengiriman.
+		report.steps.tokenContactAfterIssue = await tokenContactState(sock.authState.keys, tcJid)
+		report.steps.tcToken = {
+			jid: tcJid,
+			present: report.steps.tokenContactAfterIssue.present && (report.steps.tokenContactAfterIssue.tokenBytes ?? 0) > 0,
+			tokenBytes: report.steps.tokenContactAfterIssue.tokenBytes ?? 0,
+			attachedToMessage: report.steps.tokenContactAfterIssue.status === 'valid',
+			note: 'dihitung ulang setelah issuePrivacyTokens, sebelum pengiriman; penempelan juga tergantung server prop privacyTokenOn1to1',
+		}
+		log('TOKENCONTACT-AFTER-ISSUE', report.steps.tokenContactAfterIssue)
+		log('TC-TOKEN-AFTER-ISSUE', report.steps.tcToken)
 	}
 
 	// --- langkah 5: kirim SATU pesan tes ----------------------------------
